@@ -16,6 +16,15 @@ String clean(dynamic v) => (v ?? '').toString().trim();
 Never invalid(String message) => throw FormatException(message);
 CollectionReference<Map<String, dynamic>> items(String store, String kind) =>
     db.collection('stores').doc(store).collection(kind);
+bool isDeletedOrder(Map<String, dynamic> order) =>
+    order.containsKey('deletedAt');
+String receiptNumber(String code, DateTime createdAt) {
+  final date = createdAt.toUtc().add(const Duration(hours: 7));
+  String twoDigits(int value) => value.toString().padLeft(2, '0');
+  return 'YLK${code.toUpperCase()}'
+      '${twoDigits(date.day)}${twoDigits(date.month)}${twoDigits(date.year % 100)}';
+}
+
 String paymentStatus(num paid, num total) => paid == total
     ? 'Lunas'
     : paid == 0
@@ -32,6 +41,7 @@ Future<Map<String, dynamic>> call(
   return switch (name) {
     'completeProfile' => completeProfile(data),
     'createStore' => createStore(data),
+    'updateStore' => updateStore(data),
     'inviteEmployee' => inviteEmployee(data),
     'syncMemberships' => syncMemberships(),
     'createOrder' => createOrder(data),
@@ -106,6 +116,46 @@ Future<Map<String, dynamic>> createStore(Map<String, dynamic> d) async {
   });
 }
 
+Future<Map<String, dynamic>> updateStore(Map<String, dynamic> d) async {
+  final uid = auth.currentUser!.uid;
+  final name = clean(d['name']);
+  if (name.isEmpty || name.length > 100) {
+    invalid('Nama toko wajib diisi, maksimal 100 karakter.');
+  }
+  final key = keyHash(normalizedStoreName(name));
+  final ref = db.collection('stores').doc(d['storeId']);
+  final index = db.collection('storeNames').doc(key);
+  return db.runTransaction((transaction) async {
+    final store = (await transaction.get(ref)).data();
+    if (store == null || store['ownerId'] != uid) {
+      invalid('Hanya owner dapat mengubah detail toko.');
+    }
+    final details = {
+      'name': name,
+      'phone': clean(d['phone']),
+      'city': clean(d['city']),
+      'address': clean(d['address']),
+    };
+    if (key != store['nameKey']) {
+      final existing = await transaction.get(index);
+      final duplicate =
+          existing.exists && existing.data()?['storeId'] != ref.id;
+      if (duplicate && d['confirmDuplicate'] != true) {
+        return {'duplicate': true};
+      }
+      transaction.update(ref, {
+        ...details,
+        'nameKey': key,
+        'duplicateConfirmed': duplicate,
+      });
+      if (!existing.exists) transaction.set(index, {'storeId': ref.id});
+    } else {
+      transaction.update(ref, details);
+    }
+    return {'ok': true};
+  });
+}
+
 Future<Map<String, dynamic>> inviteEmployee(Map<String, dynamic> d) async {
   final email = clean(d['email']).toLowerCase(), store = clean(d['storeId']);
   if (!RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email)) {
@@ -177,6 +227,15 @@ Future<Map<String, dynamic>> createOrder(Map<String, dynamic> d) async {
     if (!store.exists || !customer.exists) {
       invalid('Toko atau konsumen tidak tersedia.');
     }
+    Map<String, dynamic>? perfume;
+    final perfumeId = clean(d['perfumeId']);
+    if (perfumeId.isNotEmpty) {
+      final choice = await t.get(items(storeId, 'perfumes').doc(perfumeId));
+      if (!choice.exists) {
+        invalid('Parfum tidak tersedia. Pilih ulang parfum di keranjang.');
+      }
+      perfume = {'id': choice.id, 'name': choice.data()!['name']};
+    }
     final inputs = List<Map<String, dynamic>>.from(d['lines']);
     if (inputs.isEmpty || inputs.length > maxOrderLines) {
       invalid('Pilih 1 sampai $maxOrderLines layanan per transaksi.');
@@ -242,17 +301,30 @@ Future<Map<String, dynamic>> createOrder(Map<String, dynamic> d) async {
       invalid('Pilih metode pembayaran.');
     }
     final now = Timestamp.fromMillisecondsSinceEpoch(
-          DateTime.now().millisecondsSinceEpoch,
-        ),
-        storeData = store.data()!;
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    final numbers = items(storeId, 'receiptNumbers');
+    DocumentReference<Map<String, dynamic>>? numberRef;
+    for (var attempt = 0; attempt < 5; attempt++) {
+      final code = numbers.doc().id.substring(0, 6);
+      final candidate = numbers.doc(receiptNumber(code, now.toDate()));
+      if (!(await t.get(candidate)).exists) {
+        numberRef = candidate;
+        break;
+      }
+    }
+    if (numberRef == null) invalid('Nomor nota belum tersedia. Coba lagi.');
+    final storeData = store.data()!;
+    t.set(numberRef, {'orderId': ref.id});
     t.set(ref, {
-      'number': 'YK-${ref.id}',
+      'number': numberRef.id,
       'store': {
         'name': storeData['name'],
         'address': storeData['address'],
         'phone': storeData['phone'],
       },
       'customer': {'id': customer.id, ...customer.data()!},
+      'perfume': ?perfume,
       'lines': lines,
       'total': total,
       'paid': paid,
@@ -289,6 +361,7 @@ Future<Map<String, dynamic>> updateOrder(Map<String, dynamic> d) async {
     if (previous.exists) return;
     if (!snap.exists) invalid('Transaksi tidak tersedia.');
     final order = snap.data()!;
+    if (isDeletedOrder(order)) invalid('Transaksi sudah dihapus.');
     if (d['action'] == 'pay') {
       final amount = d['amount'];
       if (amount is! int || amount <= 0 || amount > order['balance']) {
@@ -341,6 +414,33 @@ Future<Map<String, dynamic>> updateOrder(Map<String, dynamic> d) async {
     }
   });
   return {'ok': true};
+}
+
+Stream<List<String>> deleteOrders(String store, List<String> ids) async* {
+  final uid = auth.currentUser?.uid;
+  if (uid == null) invalid('Silakan masuk terlebih dahulu.');
+  final orders = items(store, 'orders');
+  // Keep each commit within the rules' document access budget.
+  const batchSize = 20;
+  for (var start = 0; start < ids.length; start += batchSize) {
+    final batch = ids.sublist(start, math.min(start + batchSize, ids.length));
+    await db.runTransaction((transaction) async {
+      final active = <DocumentReference<Map<String, dynamic>>>[];
+      for (final id in batch) {
+        final ref = orders.doc(id);
+        final order = (await transaction.get(ref)).data();
+        if (order == null) invalid('Transaksi tidak tersedia.');
+        if (!isDeletedOrder(order)) active.add(ref);
+      }
+      for (final ref in active) {
+        transaction.update(ref, {
+          'deletedAt': FieldValue.serverTimestamp(),
+          'deletedBy': uid,
+        });
+      }
+    });
+    yield batch;
+  }
 }
 
 String errorText(Object e) {

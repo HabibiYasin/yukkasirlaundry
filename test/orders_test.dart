@@ -2,12 +2,14 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:pdf/pdf.dart';
 import 'package:printing/printing.dart';
 import 'package:printing/src/interface.dart';
 import 'package:printing/src/method_channel.dart';
 import 'package:yuk_kasir/laundry_receipt.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:yuk_kasir/data.dart' show receiptNumber;
 import 'package:yuk_kasir/orders.dart';
 
 class TransparentReceiptPrinting extends MethodChannelPrinting {
@@ -25,6 +27,16 @@ class TransparentReceiptPrinting extends MethodChannelPrinting {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('receipt numbers use uppercase and the transaction date in WIB', () {
+    final number = receiptNumber('3414bb', DateTime.utc(2027, 11, 27, 17));
+    expect(number, 'YLK3414BB281127');
+    expect(number, hasLength(15));
+    expect(
+      receiptNumber('abcd09', DateTime.utc(2027, 1, 3, 16, 59)),
+      'YLKABCD09030127',
+    );
+  });
+
   test(
     'video cart and shared receipt agree on total and unpaid balance',
     () async {
@@ -71,6 +83,7 @@ void main() {
         'note': '',
       };
       final text = receiptText(data);
+      expect(text, startsWith('Laundry\nDepok\nNo. HP: 081\n'));
       final pdf = await buildLaundryPdf(data);
       expect(ascii.decode(pdf.take(5).toList()), '%PDF-');
       expect(pdf.length, greaterThan(1000));
@@ -78,6 +91,23 @@ void main() {
       expect(text, contains('Sisa tagihan: Rp 39.000'));
       expect(text, contains('20:17'));
       expect(text, contains('Belum lunas'));
+      for (final width in [58, 80]) {
+        final thermal = await buildThermalLaundryPdf({
+          ...data,
+          'number': 'YLK3414BB281127',
+          'customer': {
+            'name': 'Konsumen tes',
+            'phone': '628123456789',
+            'address': 'Jalan Melati, Depok',
+          },
+          'perfume': {'id': 'lavender', 'name': 'Lavender'},
+        }, paperWidthMm: width);
+        expect(ascii.decode(thermal.bytes.take(5).toList()), '%PDF-');
+        expect(thermal.format.width, closeTo(width * PdfPageFormat.mm, 0.01));
+        expect(thermal.format.height, inInclusiveRange(100, 400));
+      }
+      final legacyThermal = await buildThermalLaundryPdf(data);
+      expect(ascii.decode(legacyThermal.bytes.take(5).toList()), '%PDF-');
       final originalPrinting = PrintingPlatform.instance;
       PrintingPlatform.instance = TransparentReceiptPrinting();
       addTearDown(() => PrintingPlatform.instance = originalPrinting);

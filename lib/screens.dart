@@ -788,6 +788,46 @@ class _CustomerState extends State<CustomerPage> {
 class StorePage extends StatelessWidget {
   const StorePage({super.key, required this.id});
   final String id;
+
+  Future<void> editDetails(
+    BuildContext context,
+    Map<String, dynamic> store,
+  ) async {
+    final values = await form(
+      context,
+      'Edit detail toko',
+      {
+        'Nama toko': store['name'],
+        'Nomor HP': store['phone'],
+        'Kota': store['city'],
+        'Alamat': store['address'],
+      },
+      requiredFields: {'Nama toko', 'Nomor HP', 'Kota', 'Alamat'},
+    );
+    if (values == null || !context.mounted) return;
+    final data = {
+      'storeId': id,
+      'name': values['Nama toko'],
+      'phone': values['Nomor HP'],
+      'city': values['Kota'],
+      'address': values['Alamat'],
+    };
+    try {
+      final result = await call('updateStore', data);
+      if (result['duplicate'] == true &&
+          context.mounted &&
+          await confirm(
+            context,
+            'Nama toko sudah pernah digunakan',
+            'Simpan nama ini untuk toko Anda?',
+          )) {
+        await call('updateStore', {...data, 'confirmDuplicate': true});
+      }
+    } catch (e) {
+      if (context.mounted) message(context, errorText(e));
+    }
+  }
+
   @override
   Widget build(BuildContext c) => StreamBuilder(
     stream: db.collection('stores').doc(id).snapshots(),
@@ -828,33 +868,24 @@ class StorePage extends StatelessWidget {
               ),
             if (owner)
               OutlinedButton(
-                onPressed: () async {
-                  final v = await form(
-                    c,
-                    'Edit detail toko',
-                    {
-                      'Nomor HP': d['phone'],
-                      'Kota': d['city'],
-                      'Alamat': d['address'],
-                    },
-                    requiredFields: {'Nomor HP', 'Kota', 'Alamat'},
-                  );
-                  if (v != null) {
-                    try {
-                      await s.data!.reference.update({
-                        'phone': v['Nomor HP'],
-                        'city': v['Kota'],
-                        'address': v['Alamat'],
-                      });
-                    } catch (e) {
-                      if (c.mounted) message(c, errorText(e));
-                    }
-                  }
-                },
+                onPressed: () => editDetails(c, d),
                 child: const Text('Edit detail'),
               ),
             LaundryLogoSetting(store: id),
             const Divider(),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.spa_outlined),
+                title: const Text('Daftar parfum'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.push(
+                  c,
+                  MaterialPageRoute(
+                    builder: (_) => PerfumesPage(store: id, owner: owner),
+                  ),
+                ),
+              ),
+            ),
             Card(
               child: ListTile(
                 leading: const Icon(Icons.local_laundry_service_outlined),
@@ -886,6 +917,61 @@ class StorePage extends StatelessWidget {
         ),
       );
     },
+  );
+}
+
+class PerfumesPage extends StatelessWidget {
+  const PerfumesPage({super.key, required this.store, required this.owner});
+  final String store;
+  final bool owner;
+
+  Future<void> addPerfume(BuildContext context) async {
+    final values = await form(
+      context,
+      'Tambah parfum',
+      {'Nama parfum': ''},
+      requiredFields: {'Nama parfum'},
+    );
+    if (values == null || !context.mounted) return;
+    final name = values['Nama parfum']!;
+    if (name.length > 100) {
+      message(context, 'Nama parfum maksimal 100 karakter.');
+      return;
+    }
+    try {
+      await items(store, 'perfumes').add({'name': name});
+    } catch (e) {
+      if (context.mounted) message(context, errorText(e));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Daftar parfum')),
+    body: Records(
+      query: items(store, 'perfumes').orderBy('name'),
+      empty: 'Belum ada parfum.',
+      builder: (docs) => ListView.builder(
+        padding: const EdgeInsets.all(16),
+        itemCount: docs.length,
+        itemBuilder: (context, index) => ListTile(
+          leading: const Icon(Icons.spa_outlined),
+          title: Text(docs[index].data()['name']),
+        ),
+      ),
+    ),
+    bottomNavigationBar: owner
+        ? SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: FilledButton.icon(
+                onPressed: () => addPerfume(context),
+                icon: const Icon(Icons.add),
+                label: const Text('Tambah parfum'),
+              ),
+            ),
+          )
+        : null,
   );
 }
 

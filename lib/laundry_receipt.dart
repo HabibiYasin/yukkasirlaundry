@@ -59,7 +59,7 @@ Future<Uint8List> buildLaundryPdf(
                   pw.SizedBox(height: 16),
                   pw.Text('${store['address']}'),
                   pw.SizedBox(height: 4),
-                  pw.Text('Telp: ${store['phone']}'),
+                  pw.Text('No. HP: ${store['phone']}'),
                 ],
               ),
             ),
@@ -229,4 +229,125 @@ Future<Uint8List> buildLaundryPdf(
     ),
   );
   return pdf.save();
+}
+
+Future<({Uint8List bytes, PdfPageFormat format})> buildThermalLaundryPdf(
+  Map<String, dynamic> order, {
+  int paperWidthMm = 58,
+}) async {
+  final pdf = pw.Document();
+  final store = order['store'] as Map;
+  final customer = order['customer'] as Map;
+  final bold = pw.TextStyle(fontWeight: pw.FontWeight.bold);
+  final number = order['number'] as String;
+  final perfume = (order['perfume'] as Map?)?['name'] as String? ?? '-';
+  final address = (customer['address'] as String? ?? '').trim();
+
+  pw.Widget detail(String label, String value) => pw.Padding(
+    padding: const pw.EdgeInsets.symmetric(vertical: 1),
+    child: pw.Row(
+      crossAxisAlignment: pw.CrossAxisAlignment.start,
+      children: [
+        pw.SizedBox(width: 45, child: pw.Text('$label:')),
+        pw.SizedBox(width: 4),
+        pw.Expanded(child: pw.Text(value, textAlign: pw.TextAlign.right)),
+      ],
+    ),
+  );
+
+  pw.Widget amounts(String label, String value, {pw.TextStyle? style}) =>
+      pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          pw.Expanded(child: pw.Text(label, style: style)),
+          pw.SizedBox(width: 4),
+          pw.Text(value, style: style),
+        ],
+      );
+
+  pdf.addPage(
+    pw.Page(
+      pageFormat: PdfPageFormat(
+        paperWidthMm * PdfPageFormat.mm,
+        double.infinity,
+      ),
+      margin: const pw.EdgeInsets.all(4 * PdfPageFormat.mm),
+      theme: pw.ThemeData(defaultTextStyle: const pw.TextStyle(fontSize: 9)),
+      build: (_) => pw.Column(
+        mainAxisSize: pw.MainAxisSize.min,
+        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+        children: [
+          pw.Row(
+            children: [
+              pw.BarcodeWidget(
+                barcode: pw.Barcode.qrCode(
+                  errorCorrectLevel: pw.BarcodeQRCorrectionLevel.medium,
+                ),
+                data: number,
+                width: 58,
+                height: 58,
+                drawText: false,
+              ),
+              pw.SizedBox(width: 10),
+              pw.Expanded(
+                child: pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text(
+                      '${customer['name']}',
+                      style: bold.copyWith(fontSize: 10),
+                    ),
+                    pw.SizedBox(height: 3),
+                    pw.Text('${customer['phone']}'),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          pw.SizedBox(height: 10),
+          pw.Text(number, style: bold.copyWith(fontSize: 12)),
+          pw.SizedBox(height: 8),
+          detail('Outlet', '${store['name']}'),
+          detail('Terima', orderDate(order['createdAt'])),
+          pw.Padding(
+            padding: const pw.EdgeInsets.symmetric(vertical: 1),
+            child: pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+              children: [
+                pw.Text('Estimasi selesai:'),
+                pw.Text(
+                  orderDate(order['dueAt']),
+                  textAlign: pw.TextAlign.right,
+                ),
+              ],
+            ),
+          ),
+          detail('Parfum', perfume),
+          detail(
+            'Alamat',
+            address.isEmpty ? 'Alamat konsumen kosong' : address,
+          ),
+          pw.Divider(height: 10, thickness: 0.6),
+          for (final line in order['lines'] as List) ...[
+            pw.Text('${line['name']}', style: bold),
+            amounts(
+              '${line['quantity']} ${line['unit']} x ${rupiah(line['price'])}',
+              rupiah(line['amount']),
+            ),
+            pw.SizedBox(height: 3),
+          ],
+          pw.Divider(height: 10, thickness: 0.6),
+          amounts('Total', rupiah(order['total']), style: bold),
+          amounts('Dibayar', rupiah(order['paid'])),
+          amounts('Sisa tagihan', rupiah(order['balance']), style: bold),
+          pw.Text('Pembayaran: ${order['paymentStatus']}'),
+          pw.Divider(height: 10, thickness: 0.6),
+          pw.Text('Terima kasih', textAlign: pw.TextAlign.center),
+          pw.SizedBox(height: 27),
+        ],
+      ),
+    ),
+  );
+  final bytes = await pdf.save();
+  return (bytes: bytes, format: pdf.document.page(0)!.pageFormat);
 }

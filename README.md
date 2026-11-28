@@ -41,11 +41,13 @@ Operasi transaksi toko/undangan/pembayaran memerlukan internet. Impor maksimal 4
 - `stores/{id}/services/{id}`: values (19 kolom Excel).
 - `stores/{id}/customers/{id}`: name, phone, address.
 - `stores/{id}/orders/{id}`: snapshot dan total, paid, balance, status, paymentStatus, createdAt, dueAt, lastEventId.
+- `stores/{id}/perfumes/{id}` menyimpan pilihan parfum toko. Transaksi menyimpan nama parfum yang dipilih.
 - `stores/{id}/orders/{id}/events/{requestId}`: histori immutable untuk pembuatan, pembayaran dan status.
+- `stores/{id}/receiptNumbers/{number}` menyimpan ID transaksi untuk setiap nomor nota baru.
 - `invitations/{hash}`: undangan/claim terverifikasi.
 - `storeNames/{hash}`: indeks nama untuk konfirmasi duplikat.
 
-Hash baru menggunakan SHA-256 Base64 URL-safe (termasuk padding). Data emulator lama tidak dimigrasikan. Nomor nota memakai ID dokumen unik, bukan urutan global.
+Hash baru menggunakan SHA-256 Base64 URL-safe (termasuk padding). Data emulator lama tidak dimigrasikan. Nomor nota baru memakai `YLK`, enam karakter alfanumerik huruf besar, dan tanggal transaksi `DDMMYY` dalam WIB.
 
 ## Pengujian lokal opsional
 

@@ -12,10 +12,12 @@ const {
   getDoc,
   setDoc,
   updateDoc,
+  deleteDoc,
   collection,
   getDocs,
   query,
   where,
+  orderBy,
   runTransaction,
   writeBatch,
   serverTimestamp,
@@ -173,8 +175,25 @@ function orderData(id, type = "pickup", extra = {}) {
     ...extra,
   };
 }
-async function createOrder(db, id, data) {
+function shortReceiptNumber(code, stamp) {
+  const wib = new Date(stamp.toMillis() + 7 * 60 * 60 * 1000);
+  const parts = [
+    wib.getUTCDate(),
+    wib.getUTCMonth() + 1,
+    wib.getUTCFullYear() % 100,
+  ];
+  return `YLK${code}${parts.map((part) => String(part).padStart(2, "0")).join("")}`;
+}
+async function createOrder(
+  db,
+  id,
+  data,
+  reserveNumber = data.number.startsWith("YLK"),
+) {
   const b = writeBatch(db);
+  if (reserveNumber) {
+    b.set(doc(db, "stores/shop/receiptNumbers", data.number), { orderId: id });
+  }
   b.set(doc(db, "stores/shop/orders", id), data);
   b.set(doc(db, `stores/shop/orders/${id}/events/created`), {
     type: "created",
@@ -326,6 +345,32 @@ test("verified invite claim is atomic, queryable and idempotent", async () => {
     }),
   );
 });
+test("renaming a store is owner-only and reserves the normalized name", async () => {
+  const store = doc(owner, "stores/duplicate");
+  const name = "Cabang Baru";
+  const nameKey = hash("cabang baru");
+  const details = { name, nameKey, duplicateConfirmed: false };
+  await assertFails(updateDoc(doc(staff, "stores/shop"), { name: "Staf" }));
+  await assertFails(updateDoc(store, { name }));
+  await assertFails(updateDoc(store, details));
+
+  const rename = writeBatch(owner);
+  rename.update(store, details);
+  rename.set(doc(owner, "storeNames", nameKey), { storeId: "duplicate" });
+  await assertSucceeds(rename.commit());
+  await assertSucceeds(updateDoc(store, { name: "CABANG BARU", phone: "083" }));
+  assert.equal((await getDoc(store)).data().name, "CABANG BARU");
+
+  const existingName = { name: "Yuk Laundry", nameKey: hash("yuk laundry") };
+  await assertFails(updateDoc(store, existingName));
+  await assertSucceeds(
+    updateDoc(store, { ...existingName, duplicateConfirmed: true }),
+  );
+  assert.equal(
+    (await getDoc(doc(owner, "stores/shop"))).data().name,
+    "Yuk Laundry",
+  );
+});
 test("service ownership and customer access", async () => {
   await assertSucceeds(
     setDoc(doc(owner, "stores/shop/services/two"), {
@@ -357,8 +402,19 @@ test("video checkout, DP and paid checkout succeed without admin/functions", asy
     39000,
   );
 });
-test("four distinct services fit rules access limits", async () => {
+test("only the owner can add perfumes and store members can read them", async () => {
+  const perfume = (db) => doc(db, "stores/shop/perfumes", "lavender");
+  await assertFails(setDoc(perfume(staff), { name: "Lavender" }));
+  await assertFails(setDoc(perfume(owner), { name: " " }));
+  await assertFails(setDoc(perfume(owner), { name: "Lavender", price: 1000 }));
+  await assertSucceeds(setDoc(perfume(owner), { name: "Lavender" }));
+  assert.equal((await getDoc(perfume(staff))).data().name, "Lavender");
+  await assertFails(getDoc(perfume(outsider)));
+});
+test("four services and a perfume fit rules access limits", async () => {
   const data = orderData("six-lines");
+  data.number = shortReceiptNumber("FOUR04", data.createdAt);
+  data.perfume = { id: "lavender", name: "Lavender" };
   data.lines = [];
   for (let i = 0; i < 4; i++) {
     await setDoc(doc(owner, `stores/shop/services/s${i}`), {
@@ -378,6 +434,53 @@ test("four distinct services fit rules access limits", async () => {
   data.total = 12000;
   data.balance = 12000;
   await assertSucceeds(createOrder(staff, "six-lines", data));
+  assert.deepEqual(
+    (await getDoc(doc(staff, "stores/shop/orders", "six-lines"))).data().perfume,
+    data.perfume,
+  );
+});
+test("an order cannot save an invented perfume or a price for a perfume", async () => {
+  const id = "forged-perfume";
+  for (const perfume of [
+    { id: "unknown", name: "Lavender" },
+    { id: "lavender", name: "Jasmine" },
+    { id: "lavender", name: "Lavender", price: 1000 },
+    null,
+  ]) {
+    const data = orderData(id, "pickup", { perfume });
+    data.number = shortReceiptNumber("FAKE01", data.createdAt);
+    await assertFails(createOrder(staff, id, data));
+  }
+});
+test("short receipt numbers require a matching date and unique atomic reservation", async () => {
+  const data = orderData("short-receipt");
+  const number = shortReceiptNumber("3414BB", data.createdAt);
+  const reservation = doc(staff, "stores/shop/receiptNumbers", number);
+  await assertFails(
+    createOrder(staff, "short-receipt", { ...data, number }, false),
+  );
+  await assertFails(
+    createOrder(staff, "short-receipt", { ...data, number: "YLK3414BB000000" }),
+  );
+  await assertFails(
+    createOrder(staff, "short-receipt", { ...data, number: number.toLowerCase() }),
+  );
+  await assertFails(setDoc(reservation, { orderId: "short-receipt" }));
+
+  const ids = ["short-receipt", "same-number"];
+  const results = await Promise.allSettled(
+    ids.map((id) => createOrder(staff, id, { ...data, number })),
+  );
+  assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1);
+  const { orderId } = (await getDoc(reservation)).data();
+  assert.equal(
+    (await getDoc(doc(staff, "stores/shop/orders", orderId))).data().number,
+    number,
+  );
+  assert.equal(
+    (await getDoc(doc(staff, "stores/shop/orders", ids.find((id) => id !== orderId)))).exists(),
+    false,
+  );
 });
 test("forged prices totals snapshots timestamps and missing audit are denied", async () => {
   for (const [id, patch] of [
@@ -462,6 +565,60 @@ test("sequential status and full payment required for pickup", async () => {
   assert.equal(
     (await getDoc(doc(staff, "stores/shop/orders/pickup"))).data().balance,
     0,
+  );
+});
+
+test("members can archive multiple orders and still read the notes and their history", async () => {
+  const ids = Array.from({ length: 20 }, (_, index) =>
+    `archive-${String(index).padStart(2, "0")}`,
+  );
+  for (const id of ids) await createOrder(staff, id, orderData(id, "deposit"));
+  const order = (db, id = ids[0]) => doc(db, "stores/shop/orders", id);
+  const deletion = { deletedAt: serverTimestamp(), deletedBy: "staff" };
+  await assertFails(updateDoc(order(outsider), deletion));
+  await assertFails(
+    updateDoc(order(staff), { ...deletion, deletedBy: "owner" }),
+  );
+  await assertFails(
+    updateDoc(order(staff), { ...deletion, deletedAt: Timestamp.fromMillis(0) }),
+  );
+  await assertFails(updateDoc(order(staff), { ...deletion, total: 1 }));
+  await assertFails(deleteDoc(order(staff)));
+
+  const archiveOrders = () => runTransaction(staff, async (transaction) => {
+    const active = [];
+    for (const id of ids) {
+      const ref = order(staff, id);
+      if (!(await transaction.get(ref)).data().deletedAt) active.push(ref);
+    }
+    for (const ref of active) transaction.update(ref, deletion);
+  });
+  await assertSucceeds(archiveOrders());
+  await assertSucceeds(archiveOrders());
+
+  const archive = await getDocs(
+    query(collection(owner, "stores/shop/orders"), orderBy("deletedAt", "desc")),
+  );
+  assert.deepEqual(archive.docs.map((d) => d.id).sort(), ids);
+  const archived = archive.docs[0].data();
+  assert.equal(archived.paid, 10000);
+  assert.equal(archived.deletedBy, "staff");
+  assert.ok(archived.deletedAt instanceof Timestamp);
+  const receiptHistory = await getDoc(
+    doc(owner, `stores/shop/orders/${ids[0]}/events/created`),
+  );
+  assert.equal(receiptHistory.data().paid, 10000);
+  await assertFails(getDoc(order(outsider)));
+  await assertFails(updateDoc(order(staff), deletion));
+  await assertFails(
+    change(staff, ids[0], "late-payment", {
+      type: "payment",
+      amount: 1000,
+      method: "Tunai",
+    }),
+  );
+  await assertFails(
+    change(staff, ids[0], "late-status", { type: "status", to: "Diproses" }),
   );
 });
 

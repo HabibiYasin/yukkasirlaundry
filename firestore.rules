@@ -41,7 +41,7 @@ service cloud.firestore {
    allow get: if signed() && (uid() in resource.data.memberIds || invited(sid));
    allow list: if signed() && uid() in resource.data.memberIds;
    allow create: if signed() && get(/databases/$(database)/documents/users/$(uid())).data.role=='Owner' && request.resource.data.keys().hasOnly(['name','nameKey','duplicateConfirmed','phone','city','address','ownerId','memberIds','createdAt']) && nonempty(request.resource.data.name,100) && short(request.resource.data.phone,40) && short(request.resource.data.city,100) && short(request.resource.data.address,1000) && request.resource.data.ownerId==uid() && request.resource.data.memberIds==[uid()] && request.resource.data.createdAt==request.time && request.resource.data.nameKey==hash(request.resource.data.name.trim().lower().replace('\\s+',' ')) && (getAfter(/databases/$(database)/documents/storeNames/$(request.resource.data.nameKey)).data.storeId==sid || (request.resource.data.duplicateConfirmed==true && exists(/databases/$(database)/documents/storeNames/$(request.resource.data.nameKey))));
-   allow update: if (owner(sid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['phone','city','address']) && short(request.resource.data.phone,40) && short(request.resource.data.city,100) && short(request.resource.data.address,1000)) ||
+   allow update: if (owner(sid) && validStoreDetails(sid,resource.data,request.resource.data)) ||
     (signed() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds']) && request.resource.data.memberIds.toSet()==resource.data.memberIds.toSet().union([uid()].toSet()) && request.resource.data.memberIds.size()==request.resource.data.memberIds.toSet().size() && invited(sid) && accepted(sid));
    match /members/{memberId} {
     allow read: if member(sid);
@@ -52,22 +52,63 @@ service cloud.firestore {
     allow create,update: if owner(sid) && request.resource.data.keys().hasOnly(['values']) && validService(request.resource.data.values);
     allow delete: if owner(sid);
    }
+   match /perfumes/{perfumeId} {
+    allow read: if member(sid);
+    allow create: if owner(sid) && request.resource.data.keys().hasOnly(['name'])
+      && nonempty(request.resource.data.name,100) && nonempty(request.resource.data.name.trim(),100);
+   }
    match /customers/{customerId} {
     allow read: if member(sid);
     allow create,update: if member(sid) && request.resource.data.keys().hasOnly(['name','phone','address']) && nonempty(request.resource.data.name,100) && nonempty(request.resource.data.phone,40) && short(request.resource.data.address,1000);
     allow delete: if owner(sid);
    }
+   match /receiptNumbers/{number} {
+    allow get: if member(sid);
+    allow create: if member(sid)
+      && request.resource.data.keys().hasOnly(['orderId'])
+      && newOrderUsesNumber(sid,request.resource.data.orderId,number);
+   }
    match /orders/{orderId} {
     allow read: if member(sid);
-    allow create: if member(sid) && validOrder(sid,orderId,request.resource.data);
-    allow update: if member(sid) && validOrderUpdate(sid,orderId,resource.data,request.resource.data);
+    allow create: if signed() && validOrder(sid,orderId,request.resource.data);
+    allow update: if member(sid) && !('deletedAt' in resource.data) &&
+      (validOrderDeletion(resource.data,request.resource.data) || validOrderUpdate(sid,orderId,resource.data,request.resource.data));
     match /events/{eventId} {
      allow read: if member(sid);
      allow create: if member(sid) && request.resource.data.at==request.time && request.resource.data.uid==uid() && getAfter(/databases/$(database)/documents/stores/$(sid)/orders/$(orderId)).data.lastEventId==eventId &&
-      ((eventId=='created' && request.resource.data.type=='created' && !exists(/databases/$(database)/documents/stores/$(sid)/orders/$(orderId))) ||
+      ((eventId=='created' && request.resource.data.type=='created' && !exists(/databases/$(database)/documents/stores/$(sid)/orders/$(orderId)) && validOrderPerfume(sid,getAfter(/databases/$(database)/documents/stores/$(sid)/orders/$(orderId)).data)) ||
        (eventId!='created' && get(/databases/$(database)/documents/stores/$(sid)/orders/$(orderId)).data.lastEventId!=eventId));
     }
    }
+  }
+  function validStoreDetails(s,old,d){
+   let index=/databases/$(database)/documents/storeNames/$(d.nameKey);
+   return d.diff(old).affectedKeys().hasOnly(['name','nameKey','duplicateConfirmed','phone','city','address'])
+    && nonempty(d.name,100) && nonempty(d.name.trim(),100)
+    && short(d.phone,40) && short(d.city,100) && short(d.address,1000)
+    && d.nameKey==hash(d.name.trim().lower().replace('\\s+',' '))
+    && (d.nameKey==old.nameKey
+      ? d.get('duplicateConfirmed',false)==old.get('duplicateConfirmed',false)
+      : ((d.duplicateConfirmed==false && getAfter(index).data.storeId==s)
+        || (d.duplicateConfirmed==true && exists(index) && get(index).data.storeId!=s)));
+  }
+  function newOrderUsesNumber(s,id,n){
+   let order=/databases/$(database)/documents/stores/$(s)/orders/$(id);
+   let d=getAfter(order).data;
+   return !exists(order) && d.number==n && n.matches('YLK[A-Z0-9]{6}'+receiptDate(d.createdAt));
+  }
+  function twoDigits(n){return (n<10?'0':'')+string(n);}
+  function receiptDate(stamp){
+   let wib=stamp+duration.value(7,'h');
+   return twoDigits(wib.day())+twoDigits(wib.month())+twoDigits(wib.year()%100);
+  }
+  function validOrderNumber(s,id,d){
+   return d.number=='YK-'+id
+    || getAfter(/databases/$(database)/documents/stores/$(s)/receiptNumbers/$(d.number)).data.orderId==id;
+  }
+  function validOrderDeletion(old,d){
+   return d.diff(old).affectedKeys().hasOnly(['deletedAt','deletedBy'])
+    && d.get('deletedAt',null)==request.time && d.get('deletedBy',null)==uid();
   }
   function validService(v){return v is list && v.size()==19 && nonempty(v[0],200) && nonempty(v[1],40) && short(v[7],1000) && nonnegative(v[2]) && nonnegative(v[3]) && v[2]%1==0 && v[3]%1==0 && v[2]*24+v[3]<=8760 && nonnegative(v[4]) && nonnegative(v[5]) && nonnegative(v[6]) && nonnegative(v[8]) && nonnegative(v[9]) && nonnegative(v[10]) && nonnegative(v[11]) && nonnegative(v[12]) && nonnegative(v[13]) && nonnegative(v[14]) && nonnegative(v[15]) && nonnegative(v[16]) && nonnegative(v[17]) && nonnegative(v[18]);}
   function line(s,l){
@@ -79,14 +120,20 @@ service cloud.firestore {
   }
   function amountAt(ls,i){return ls.size()<=i?0:ls[i].amount;}
   function customerSnapshot(s,c){let actual=get(/databases/$(database)/documents/stores/$(s)/customers/$(c.id)).data;return c.keys().hasOnly(['id','name','phone','address']) && c.name==actual.name && c.phone==actual.phone && c.address==actual.address;}
+  function validOrderPerfume(s,d){
+   let p=d.get('perfume',null);
+   return !('perfume' in d) || (p is map && p.keys().hasOnly(['id','name'])
+    && p.name==get(/databases/$(database)/documents/stores/$(s)/perfumes/$(p.id)).data.name);
+  }
   function createdEvent(s,id,d){let e=getAfter(/databases/$(database)/documents/stores/$(s)/orders/$(id)/events/created).data;return e.keys().hasOnly(['type','uid','at','paid','method']) && e.type=='created' && e.uid==uid() && e.at==request.time && e.paid==d.paid && e.method==d.paymentMethod;}
   function validOrder(s,id,d){
    let ls=d.lines;
    let st=store(s);
-   return d.keys().hasOnly(['number','store','customer','lines','total','paid','balance','paymentType','paymentMethod','paymentStatus','status','note','createdAt','dueAt','createdBy','lastEventId'])
-    && d.number=='YK-'+id && d.createdBy==uid() && d.lastEventId=='created' && d.status=='Baru' && short(d.note,1000)
+   return uid() in st.memberIds && d.keys().hasOnly(['number','store','customer','perfume','lines','total','paid','balance','paymentType','paymentMethod','paymentStatus','status','note','createdAt','dueAt','createdBy','lastEventId'])
+    && d.createdBy==uid() && d.lastEventId=='created' && d.status=='Baru' && short(d.note,1000)
     && d.store=={'name':st.name,'address':st.address,'phone':st.phone} && customerSnapshot(s,d.customer)
     && d.createdAt is timestamp && d.createdAt>=request.time-duration.value(5,'m') && d.createdAt<=request.time+duration.value(1,'m')
+    && validOrderNumber(s,id,d)
     && ls is list && ls.size()>0 && ls.size()<=4
     && line(s,ls[0]) && (ls.size()<2 || (ls[1].durationHours<=ls[0].durationHours && line(s,ls[1]))) && (ls.size()<3 || (ls[2].durationHours<=ls[0].durationHours && line(s,ls[2]))) && (ls.size()<4 || (ls[3].durationHours<=ls[0].durationHours && line(s,ls[3])))
     && d.dueAt==d.createdAt+duration.value(ls[0].durationHours,'h')

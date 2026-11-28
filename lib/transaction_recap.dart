@@ -192,17 +192,20 @@ class _TransactionRecapState extends State<TransactionRecapPage> {
         : AppBar(title: const Text('Rekap transaksi')),
     body: Column(
       children: [
-        Align(
-          alignment: Alignment.centerRight,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: MonthSelector(
-              value: month,
-              onChanged: (value) => setState(() {
-                month = value;
-                loadMonth();
-              }),
-            ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Wrap(
+            spacing: 8,
+            children: [
+              DeletedOrdersButton(store: widget.store),
+              MonthSelector(
+                value: month,
+                onChanged: (value) => setState(() {
+                  month = value;
+                  loadMonth();
+                }),
+              ),
+            ],
           ),
         ),
         Expanded(
@@ -227,7 +230,9 @@ class _TransactionRecapState extends State<TransactionRecapPage> {
               if (!snapshot.hasData) {
                 return const Center(child: CircularProgressIndicator());
               }
-              final docs = snapshot.data!.docs;
+              final docs = snapshot.data!.docs
+                  .where((doc) => !isDeletedOrder(doc.data()))
+                  .toList();
               final turnover = totalTurnover(docs.map((d) => d.data()));
               return ListView.builder(
                 padding: const EdgeInsets.all(20),

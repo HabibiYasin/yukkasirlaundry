@@ -8,10 +8,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
+import 'package:pdf/pdf.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:printing/printing.dart';
 
 import 'data.dart';
+import 'bluetooth_receipt.dart';
 import 'whatsapp_receipt.dart';
 import 'screens.dart' show Records, form, message, confirm;
 
@@ -51,10 +53,13 @@ class CreateOrderPage extends StatefulWidget {
   State<CreateOrderPage> createState() => _CreateOrderState();
 }
 
+typedef _OrderPerfume = ({String id, String name});
+
 class _CreateOrderState extends State<CreateOrderPage> {
   int step = 0;
   String search = '', paymentType = 'pickup', method = 'Tunai';
   QueryDocumentSnapshot<Map<String, dynamic>>? customer;
+  _OrderPerfume? perfume;
   final lines = <OrderDraftLine>[];
   final note = TextEditingController(), deposit = TextEditingController();
   late final String requestId = items(widget.store, 'orders').doc().id;
@@ -145,6 +150,43 @@ class _CreateOrderState extends State<CreateOrderPage> {
     });
   }
 
+  Future<void> selectPerfume() async {
+    final selected = await showDialog<_OrderPerfume>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Pilih parfum'),
+        content: SizedBox(
+          width: 360,
+          height: 280,
+          child: Records(
+            query: items(widget.store, 'perfumes').orderBy('name'),
+            empty: 'Tambahkan pilihan parfum melalui Detail toko.',
+            builder: (docs) => ListView.builder(
+              itemCount: docs.length,
+              itemBuilder: (context, index) {
+                final doc = docs[index];
+                final name = doc.data()['name'] as String;
+                return ListTile(
+                  title: Text(name),
+                  selected: perfume?.id == doc.id,
+                  onTap: () =>
+                      Navigator.pop(dialogContext, (id: doc.id, name: name)),
+                );
+              },
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Batal'),
+          ),
+        ],
+      ),
+    );
+    if (selected != null && mounted) setState(() => perfume = selected);
+  }
+
   Future<void> save() async {
     final paid = paymentType == 'paid'
         ? total
@@ -165,6 +207,7 @@ class _CreateOrderState extends State<CreateOrderPage> {
         'storeId': widget.store,
         'requestId': requestId,
         'customerId': customer!.id,
+        if (perfume != null) 'perfumeId': perfume!.id,
         'lines': lines.map((l) => l.payload).toList(),
         'note': note.text,
         'paymentType': paymentType,
@@ -393,6 +436,25 @@ class _CreateOrderState extends State<CreateOrderPage> {
         icon: const Icon(Icons.add_shopping_cart),
         label: const Text('Tambah layanan lainnya'),
       ),
+      if (perfume case final selected?)
+        Card(
+          child: ListTile(
+            title: Text(selected.name),
+            subtitle: const Text('Parfum'),
+            onTap: selectPerfume,
+            trailing: IconButton(
+              tooltip: 'Hapus pilihan parfum',
+              onPressed: () => setState(() => perfume = null),
+              icon: const Icon(Icons.close),
+            ),
+          ),
+        )
+      else
+        OutlinedButton.icon(
+          onPressed: selectPerfume,
+          icon: const Icon(Icons.spa_outlined),
+          label: const Text('Tambahkan parfum'),
+        ),
       const SizedBox(height: 16),
       TextField(
         controller: note,
@@ -477,9 +539,9 @@ class _CreateOrderState extends State<CreateOrderPage> {
 
 String receiptText(Map<String, dynamic> d) {
   final b = StringBuffer();
-  b.writeln('NOTA LAUNDRY • ${d['store']['name']}');
+  b.writeln(d['store']['name']);
   b.writeln(d['store']['address']);
-  b.writeln('Telp: ${d['store']['phone']}');
+  b.writeln('No. HP: ${d['store']['phone']}');
   b.writeln('\nNomor: ${d['number']}');
   b.writeln('Konsumen: ${d['customer']['name']}');
   b.writeln('HP: ${d['customer']['phone']}');
@@ -502,22 +564,113 @@ String receiptText(Map<String, dynamic> d) {
 }
 
 class OrdersPage extends StatefulWidget {
-  const OrdersPage({super.key, required this.store});
+  const OrdersPage({super.key, required this.store, this.deleted = false});
   final String store;
+  final bool deleted;
   @override
   State<OrdersPage> createState() => _OrdersState();
 }
 
 class _OrdersState extends State<OrdersPage> {
   String filter = 'Semua', search = '';
+  bool selecting = false, deleting = false;
+  final selected = <String>{};
+  late final query = items(
+    widget.store,
+    'orders',
+  ).orderBy(widget.deleted ? 'deletedAt' : 'createdAt', descending: true);
+
+  void toggleOrder(String id, bool checked) {
+    setState(() {
+      if (checked) {
+        selected.add(id);
+      } else {
+        selected.remove(id);
+      }
+    });
+  }
+
+  Future<void> deleteSelected() async {
+    final ids = selected.toList();
+    if (!await confirm(
+          context,
+          'Hapus ${ids.length} transaksi?',
+          'Nota yang dipilih akan dipindahkan ke Transaksi Dihapus.',
+        ) ||
+        !mounted) {
+      return;
+    }
+    setState(() => deleting = true);
+    try {
+      await for (final batch in deleteOrders(widget.store, ids)) {
+        if (mounted) setState(() => selected.removeAll(batch));
+      }
+      if (!mounted) return;
+      setState(() => selecting = false);
+      message(
+        context,
+        '${ids.length} transaksi dipindahkan ke Transaksi Dihapus.',
+      );
+    } catch (e) {
+      if (mounted) {
+        message(context, 'Penghapusan belum selesai. ${errorText(e)}');
+      }
+    } finally {
+      if (mounted) setState(() => deleting = false);
+    }
+  }
+
   @override
   Widget build(BuildContext c) => Scaffold(
-    appBar: AppBar(title: const Text('Proses transaksi')),
+    appBar: AppBar(
+      title: Text(widget.deleted ? 'Transaksi Dihapus' : 'Proses transaksi'),
+    ),
     body: Column(
       children: [
+        if (!widget.deleted)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: selecting
+                  ? [
+                      TextButton.icon(
+                        onPressed: deleting
+                            ? null
+                            : () => setState(() {
+                                selecting = false;
+                                selected.clear();
+                              }),
+                        icon: const Icon(Icons.close),
+                        label: const Text('Batal'),
+                      ),
+                      FilledButton.icon(
+                        onPressed: deleting || selected.isEmpty
+                            ? null
+                            : deleteSelected,
+                        icon: const Icon(Icons.delete_outline),
+                        label: Text(
+                          deleting
+                              ? 'Menghapus…'
+                              : 'Hapus (${selected.length})',
+                        ),
+                      ),
+                    ]
+                  : [
+                      TextButton.icon(
+                        onPressed: () => setState(() => selecting = true),
+                        icon: const Icon(Icons.checklist),
+                        label: const Text('Pilih transaksi'),
+                      ),
+                      DeletedOrdersButton(store: widget.store),
+                    ],
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.all(16),
           child: TextField(
+            enabled: !deleting,
             decoration: const InputDecoration(
               hintText: 'Cari nomor nota / konsumen',
               prefixIcon: Icon(Icons.search),
@@ -535,7 +688,9 @@ class _OrdersState extends State<OrdersPage> {
                     child: ChoiceChip(
                       label: Text(v),
                       selected: filter == v,
-                      onSelected: (_) => setState(() => filter = v),
+                      onSelected: deleting
+                          ? null
+                          : (_) => setState(() => filter = v),
                     ),
                   ),
                 )
@@ -544,49 +699,99 @@ class _OrdersState extends State<OrdersPage> {
         ),
         Expanded(
           child: Records(
-            query: items(
-              widget.store,
-              'orders',
-            ).orderBy('createdAt', descending: true),
-            empty: 'Belum ada transaksi.',
+            query: query,
+            empty: widget.deleted
+                ? 'Belum ada transaksi yang dihapus.'
+                : 'Belum ada transaksi.',
             builder: (docs) {
               final rows = docs
                   .where(
                     (d) =>
+                        isDeletedOrder(d.data()) == widget.deleted &&
                         (filter == 'Semua' || d.data()['status'] == filter) &&
                         '${d.data()['number']} ${d.data()['customer']['name']}'
                             .toLowerCase()
                             .contains(search),
                   )
                   .toList();
-              return ListView(
+              if (rows.isEmpty) {
+                final unfiltered = search.isEmpty && filter == 'Semua';
+                return Center(
+                  child: Text(
+                    unfiltered
+                        ? 'Belum ada transaksi.'
+                        : 'Tidak ada transaksi yang cocok.',
+                  ),
+                );
+              }
+              final allSelected =
+                  selecting && rows.every((doc) => selected.contains(doc.id));
+              return ListView.builder(
                 padding: const EdgeInsets.all(16),
-                children: [
-                  if (rows.isEmpty)
-                    const Text('Tidak ada transaksi yang cocok.'),
-                  for (final doc in rows)
-                    Card(
-                      child: ListTile(
-                        title: Text(
-                          '${doc.data()['customer']['name']} • ${rupiah(doc.data()['total'])}',
-                        ),
-                        subtitle: Text(
-                          '${doc.data()['number']}\n${doc.data()['status']} • ${doc.data()['paymentStatus']}\nSelesai: ${orderDate(doc.data()['dueAt'])}',
-                        ),
-                        isThreeLine: true,
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () => Navigator.push(
-                          c,
-                          MaterialPageRoute(
-                            builder: (_) => OrderDetailPage(
-                              store: widget.store,
-                              id: doc.id,
-                            ),
-                          ),
-                        ),
+                itemCount: rows.length + (selecting ? 1 : 0),
+                itemBuilder: (context, index) {
+                  if (selecting && index == 0) {
+                    return CheckboxListTile(
+                      title: const Text('Pilih semua yang tampil'),
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: allSelected,
+                      onChanged: deleting
+                          ? null
+                          : (value) => setState(() {
+                              final ids = rows.map((doc) => doc.id);
+                              if (value == true) {
+                                selected.addAll(ids);
+                              } else {
+                                selected.removeAll(ids);
+                              }
+                            }),
+                    );
+                  }
+                  final doc = rows[selecting ? index - 1 : index];
+                  final order = doc.data();
+                  final checked = selected.contains(doc.id);
+                  final date = widget.deleted
+                      ? 'Dihapus: ${orderDate(order['deletedAt'])}'
+                      : 'Selesai: ${orderDate(order['dueAt'])}';
+                  return Card(
+                    key: ValueKey(doc.id),
+                    child: ListTile(
+                      leading: selecting
+                          ? Checkbox(
+                              value: checked,
+                              semanticLabel: 'Pilih ${order['number']}',
+                              onChanged: deleting
+                                  ? null
+                                  : (value) =>
+                                        toggleOrder(doc.id, value == true),
+                            )
+                          : null,
+                      title: Text(
+                        '${order['customer']['name']} • ${rupiah(order['total'])}',
                       ),
+                      subtitle: Text(
+                        '${order['number']}\n${order['status']} • ${order['paymentStatus']}\n$date',
+                      ),
+                      isThreeLine: true,
+                      trailing: selecting
+                          ? null
+                          : const Icon(Icons.chevron_right),
+                      onTap: deleting
+                          ? null
+                          : selecting
+                          ? () => toggleOrder(doc.id, !checked)
+                          : () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => OrderDetailPage(
+                                  store: widget.store,
+                                  id: doc.id,
+                                ),
+                              ),
+                            ),
                     ),
-                ],
+                  );
+                },
               );
             },
           ),
@@ -595,6 +800,25 @@ class _OrdersState extends State<OrdersPage> {
     ),
   );
 }
+
+class DeletedOrdersButton extends StatelessWidget {
+  const DeletedOrdersButton({super.key, required this.store});
+  final String store;
+
+  @override
+  Widget build(BuildContext context) => TextButton.icon(
+    onPressed: () => Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => OrdersPage(store: store, deleted: true),
+      ),
+    ),
+    icon: const Icon(Icons.delete_outline),
+    label: const Text('Transaksi Dihapus'),
+  );
+}
+
+enum _ReceiptFormat { regular, thermal }
 
 class OrderDetailPage extends StatefulWidget {
   const OrderDetailPage({
@@ -610,7 +834,34 @@ class OrderDetailPage extends StatefulWidget {
 }
 
 class _OrderDetailState extends State<OrderDetailPage> {
-  bool busy = false, sharing = false;
+  bool busy = false, sharing = false, printing = false;
+  late final orderStream = items(
+    widget.store,
+    'orders',
+  ).doc(widget.id).snapshots();
+
+  Future<void> deleteOrder(String number) async {
+    if (!await confirm(
+          context,
+          'Hapus nota $number?',
+          'Nota ini akan dipindahkan ke Transaksi Dihapus.',
+        ) ||
+        !mounted) {
+      return;
+    }
+    setState(() => busy = true);
+    try {
+      await deleteOrders(widget.store, [widget.id]).single;
+      if (!mounted) return;
+      message(context, 'Nota dipindahkan ke Transaksi Dihapus.');
+      if (ModalRoute.of(context)?.isCurrent ?? false) Navigator.pop(context);
+    } catch (e) {
+      if (mounted) message(context, errorText(e));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> shareReceipt(Map<String, dynamic> d) async {
     final format = await showDialog<String>(
       context: context,
@@ -717,17 +968,63 @@ class _OrderDetailState extends State<OrderDetailPage> {
   }
 
   Future<void> printReceipt(Map<String, dynamic> d) async {
+    final format = await showDialog<_ReceiptFormat>(
+      context: context,
+      builder: (c) => SimpleDialog(
+        title: const Text('Cetak nota'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(c, _ReceiptFormat.regular),
+            child: const Text('Cetak nota biasa (A4)'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(c, _ReceiptFormat.thermal),
+            child: const Text('Cetak nota thermal'),
+          ),
+        ],
+      ),
+    );
+    if (format == null || !mounted) return;
+    setState(() => printing = true);
     try {
-      final bytes = await buildLaundryPdf(
-        d,
-        logo: await LaundryLogo.load(widget.store),
-      );
-      await Printing.layoutPdf(
-        name: 'nota-${d['number']}.pdf',
-        onLayout: (_) async => bytes,
-      );
+      if (format == _ReceiptFormat.thermal &&
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.android) {
+        final printer = await BluetoothReceipt.print(context, d);
+        if (mounted && printer != null) {
+          message(context, 'Nota dikirim ke $printer.');
+        }
+      } else if (format == _ReceiptFormat.thermal) {
+        final receipt = await buildThermalLaundryPdf(d);
+        if (!mounted) return;
+        await Printing.layoutPdf(
+          name: 'nota-thermal-${d['number']}.pdf',
+          format: receipt.format,
+          onLayout: (paper) async {
+            final widthMm = paper.width / PdfPageFormat.mm;
+            if ((widthMm - 80).abs() <= 2) {
+              return (await buildThermalLaundryPdf(d, paperWidthMm: 80)).bytes;
+            }
+            return receipt.bytes;
+          },
+        );
+      } else {
+        final bytes = await buildLaundryPdf(
+          d,
+          logo: await LaundryLogo.load(widget.store),
+        );
+        if (!mounted) return;
+        await Printing.layoutPdf(
+          name: 'nota-${d['number']}.pdf',
+          onLayout: (_) async => bytes,
+        );
+      }
+    } on PlatformException catch (e) {
+      if (mounted) message(context, e.message ?? 'Cetak nota gagal.');
     } catch (e) {
       if (mounted) message(context, errorText(e));
+    } finally {
+      if (mounted) setState(() => printing = false);
     }
   }
 
@@ -735,7 +1032,7 @@ class _OrderDetailState extends State<OrderDetailPage> {
   Widget build(BuildContext c) => Scaffold(
     appBar: AppBar(title: const Text('Nota transaksi')),
     body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream: items(widget.store, 'orders').doc(widget.id).snapshots(),
+      stream: orderStream,
       builder: (c, s) {
         if (s.hasError) return Center(child: Text(errorText(s.error!)));
         if (!s.hasData) return const Center(child: CircularProgressIndicator());
@@ -743,6 +1040,7 @@ class _OrderDetailState extends State<OrderDetailPage> {
           return const Center(child: Text('Transaksi tidak tersedia.'));
         }
         final d = s.data!.data()!;
+        final deleted = isDeletedOrder(d);
         final next = {
           'Baru': 'Diproses',
           'Diproses': 'Siap diambil',
@@ -751,7 +1049,14 @@ class _OrderDetailState extends State<OrderDetailPage> {
         return ListView(
           padding: const EdgeInsets.all(20),
           children: [
-            if (widget.created) ...[
+            if (deleted) ...[
+              Text(
+                'Dihapus pada ${orderDate(d['deletedAt'])}',
+                style: Theme.of(c).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (widget.created && !deleted) ...[
               const Icon(Icons.check_circle, color: Colors.teal, size: 64),
               const Text(
                 'Transaksi telah dibuat',
@@ -766,28 +1071,45 @@ class _OrderDetailState extends State<OrderDetailPage> {
                 child: LaundryReceiptPreview(order: d, store: widget.store),
               ),
             ),
-            Wrap(
-              spacing: 12,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: () => printReceipt(d),
-                  icon: const Icon(Icons.print_outlined),
-                  label: const Text('Cetak nota'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: sharing ? null : () => shareReceipt(d),
-                  icon: const Icon(Icons.share_outlined),
-                  label: const Text('Kirim nota'),
-                ),
-              ],
-            ),
+            if (d['perfume'] case {'name': final String name})
+              ListTile(
+                leading: const Icon(Icons.spa_outlined),
+                title: Text(name),
+                subtitle: const Text('Parfum'),
+              ),
+            if (!deleted)
+              Wrap(
+                spacing: 12,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: printing || busy ? null : () => printReceipt(d),
+                    icon: const Icon(Icons.print_outlined),
+                    label: const Text('Cetak nota'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: sharing || busy ? null : () => shareReceipt(d),
+                    icon: const Icon(Icons.share_outlined),
+                    label: const Text('Kirim nota'),
+                  ),
+                  TextButton.icon(
+                    onPressed: busy || sharing || printing
+                        ? null
+                        : () => deleteOrder(d['number']),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Theme.of(c).colorScheme.error,
+                    ),
+                    icon: const Icon(Icons.delete_outline),
+                    label: const Text('Hapus nota'),
+                  ),
+                ],
+              ),
             const SizedBox(height: 20),
-            if (pending != null)
+            if (!deleted && pending != null)
               FilledButton(
                 onPressed: busy ? null : () => mutate(pending!),
                 child: const Text('Coba ulang perubahan sebelumnya'),
               ),
-            if (pending == null && d['balance'] > 0)
+            if (!deleted && pending == null && d['balance'] > 0)
               OutlinedButton(
                 onPressed: busy
                     ? null
@@ -834,7 +1156,7 @@ class _OrderDetailState extends State<OrderDetailPage> {
                       },
                 child: const Text('Catat pembayaran / pelunasan'),
               ),
-            if (pending == null && next != null)
+            if (!deleted && pending == null && next != null)
               FilledButton(
                 onPressed: busy
                     ? null

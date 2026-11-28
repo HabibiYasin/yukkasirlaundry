@@ -96,8 +96,9 @@ class _StoreSummaryState extends State<StoreSummary> {
         setState(() {
           loaded = true;
           failures.remove('orders');
-          orders = snapshot.docs.map((d) => d.data()).toList();
-          final ids = snapshot.docs.map((d) => d.id).toSet();
+          final active = snapshot.docs.where((d) => !isDeletedOrder(d.data()));
+          orders = active.map((d) => d.data()).toList();
+          final ids = active.map((d) => d.id).toSet();
           for (final id in payments.keys.toList()) {
             if (!ids.contains(id)) {
               payments.remove(id)?.cancel();
@@ -107,7 +108,7 @@ class _StoreSummaryState extends State<StoreSummary> {
           }
           // Per-order queries preserve the existing store membership rules and
           // include payments this month for orders from previous months.
-          for (final doc in snapshot.docs) {
+          for (final doc in active) {
             payments.putIfAbsent(
               doc.id,
               () => doc.reference

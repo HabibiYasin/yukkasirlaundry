@@ -10,8 +10,11 @@ import androidx.core.content.FileProvider
 import java.io.File
 
 class MainActivity : FlutterActivity() {
+    private var bluetoothReceipt: BluetoothReceipt? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        bluetoothReceipt = BluetoothReceipt(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "yuk_kasir/whatsapp_receipt")
             .setMethodCallHandler { call, result ->
                 if (call.method != "sendReceipt") {
@@ -62,5 +65,20 @@ class MainActivity : FlutterActivity() {
                     result.error("launch_failed", "Gagal membuka nota di WhatsApp. Silakan coba lagi.", null)
                 }
             }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        bluetoothReceipt?.onRequestPermissionsResult(requestCode, grantResults)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        bluetoothReceipt?.close()
+        bluetoothReceipt = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 }
